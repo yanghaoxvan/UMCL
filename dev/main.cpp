@@ -1,8 +1,8 @@
-// 本软件不提供，不分发任何游戏本体，仅提供网络下载逻辑，真要起诉的话投诉BMCAPI
+// 本软件不提供，不分发任何游戏本体，仅提供网络下载逻辑，所有mc数据均来源于MOJANG/BMCAPI
 // 编译：g++ main.cpp -o UMCL.exe -mwindows -municode -std=c++17 -O2
 //        -lcomctl32 -lgdiplus -lurlmon -lshell32 -lcomdlg32
 //        -lwinhttp -lole32 -loleaut32 -luuid -lm -lpthread -lbcrypt
-// 代码开始 1.0-alpha (绝对禁用 -D + 假死续命机制)
+// 代码开始 1.0-alpha (绝对禁用 -D + 假死续命机制 + --config 高级配置)
 
 #define WIN32_LEAN_AND_MEAN
 
@@ -26,6 +26,7 @@
 #include <set>
 #include <algorithm>
 #include <regex>
+#include <shellapi.h>
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "gdiplus.lib")
@@ -62,6 +63,20 @@ static std::atomic<DWORD> g_dwExtractPid{ 0 };
 #define WM_APP_LOG         (WM_APP + 2)
 #define WM_APP_FILL_VERS   (WM_APP + 3)
 
+// ================== 配置结构体 ==================
+struct Config {
+	std::wstring GameDir = L"";       // 空代表用默认（exe旁的.minecraft）
+	int MemoryLevel = -1;             // -1代表未配置(走物理内存检测)，0=512M，1=2012M，2=3026M
+	std::wstring JavaPath = L"NULL";  // NULL代表自动检测
+	int JavaVersion = 0;              // 0代表未配置
+	int ModSaveIsolate = 1;           // 1=隔离，0=共享（目前通过GameDir隔离实现）
+	std::wstring VersionCrc32 = L"";  // 存放最新CRC32用于校验
+	int NotVersionNew = 0;            // 0=默认逻辑（网络正常下载，断网用本地缓存），1=强制本地缓存
+};
+
+static Config g_AppConfig;
+
+// 全局辅助函数声明
 static bool HttpDownloadToFile(const std::wstring& url, const std::wstring& localPath);
 static bool SmartDownloadMCFile(const std::wstring& url, const std::wstring& localPath);
 static bool ExtractWithPowerShell(const std::wstring& archive, const std::wstring& destDir);
@@ -199,12 +214,28 @@ static std::wstring GetExeDir()
 	if (pos == std::wstring::npos) return L".";
 	return full.substr(0, pos);
 }
+
+// ==== 修改后的 GetGameDir：支持 .uscg 里的 GameDir ====
 static std::wstring GetGameDir()
 {
-	std::wstring dir = GetExeDir() + L"\\.minecraft";
+	std::wstring dir;
+	if (g_AppConfig.GameDir.empty()) {
+		dir = GetExeDir() + L"\\.minecraft";
+	} else {
+		// 支持绝对路径和相对路径
+		std::wstring cfgPath = g_AppConfig.GameDir;
+		if (cfgPath.size() >= 2 && cfgPath[1] == L':') {
+			dir = NormalizeWinPath(cfgPath);
+		} else if (cfgPath.size() >= 2 && cfgPath[0] == L'\\' && cfgPath[1] == L'\\') {
+			dir = NormalizeWinPath(cfgPath);
+		} else {
+			dir = NormalizeWinPath(GetExeDir() + L"\\" + cfgPath);
+		}
+	}
 	if (!DirExistsW(dir)) EnsureDirectoryRecursiveW(dir);
 	return dir;
 }
+
 static bool Is32BitSystem()
 {
 	BOOL isWow64 = FALSE;
@@ -435,8 +466,24 @@ static void RunFullCheck(const std::wstring& gameDir, const std::wstring& mcVer)
 	DoFixDownload();
 }
 
+// ==== 修改后的 GetXmxArg：支持 .uscg 里的内存档位 ====
 static std::wstring GetXmxArg()
 {
+	// 如果配置了 MemoryLevel，优先使用配置
+	if (g_AppConfig.MemoryLevel >= 0 && g_AppConfig.MemoryLevel <= 2)
+	{
+		if (g_AppConfig.MemoryLevel == 0) {
+			AppendLog(L"[JAVA] 使用 .uscg 配置：低内存 (512M)");
+			return L"-Xmx512M -Xms256M -XX:+UseG1GC -XX:MaxMetaspaceSize=128M -XX:+UseStringDeduplication";
+		} else if (g_AppConfig.MemoryLevel == 1) {
+			AppendLog(L"[JAVA] 使用 .uscg 配置：中等内存 (2012M)");
+			return L"-Xmx2012M -Xms1024M";
+		} else {
+			AppendLog(L"[JAVA] 使用 .uscg 配置：高内存 (3026M)");
+			return L"-Xmx3026M -Xms1024M";
+		}
+	}
+	
 	MEMORYSTATUSEX memInfo;
 	memInfo.dwLength = sizeof(MEMORYSTATUSEX);
 	if (GlobalMemoryStatusEx(&memInfo))
@@ -466,9 +513,9 @@ static std::wstring ToAbs_GameDir(const std::wstring& exeDir, const std::wstring
 	if (rel.size() >= 2 && rel[1] == L':') return NormalizeWinPath(rel);
 	if (rel.size() >= 2 && rel[0] == L'\\' && rel[1] == L'\\') return NormalizeWinPath(rel);
 	std::wstring cleaned = CleanRelPath(rel);
-	if (cleaned.empty()) return NormalizeWinPath(exeDir + L"\\.minecraft");
+	if (cleaned.empty()) return NormalizeWinPath(GetGameDir()); // 回退到 GetGameDir
 	if (_wcsnicmp(cleaned.c_str(), L".minecraft", 11) == 0 && (cleaned.size() == 11 || cleaned[11] == L'\\'))
-		return NormalizeWinPath(exeDir + L"\\" + cleaned);
+		return NormalizeWinPath(GetGameDir() + L"\\" + cleaned.substr(11));
 	auto startsWith = [&](const wchar_t* p) -> bool
 	{
 		size_t n = wcslen(p);
@@ -476,11 +523,11 @@ static std::wstring ToAbs_GameDir(const std::wstring& exeDir, const std::wstring
 	};
 	if (startsWith(L"libraries") || startsWith(L"versions") || startsWith(L"assets") ||
 		startsWith(L"temp") || startsWith(L"OpenJDK-JRE") || startsWith(L"logs") || startsWith(L"saves"))
-		return NormalizeWinPath(exeDir + L"\\.minecraft\\" + cleaned);
+		return NormalizeWinPath(GetGameDir() + L"\\" + cleaned);
 	bool looksLikeVersion = !cleaned.empty() && (iswdigit(cleaned[0]) != 0);
 	if (!looksLikeVersion) looksLikeVersion = (cleaned.find(L'.') != std::wstring::npos && cleaned.find(L'\\') != std::wstring::npos);
-	if (looksLikeVersion) return NormalizeWinPath(exeDir + L"\\.minecraft\\versions\\" + cleaned);
-	return NormalizeWinPath(exeDir + L"\\.minecraft\\" + cleaned);
+	if (looksLikeVersion) return NormalizeWinPath(GetGameDir() + L"\\versions\\" + cleaned);
+	return NormalizeWinPath(GetGameDir() + L"\\" + cleaned);
 }
 static std::wstring ToAbs_ExeDir(const std::wstring& exeDir, const std::wstring& rel)
 {
@@ -520,11 +567,39 @@ static std::wstring PsEscapeSingleQuote(const std::wstring& s)
 }
 
 // ============ 下载函数（加入 5 秒假死检测 + 15 分钟无增长才杀） ============
+// 检查网络连接
+static bool CheckNetworkConnection()
+{
+	if (g_bIsExitRequested) return false;
+	
+	std::wstring cmd = L"powershell -NoProfile -ExecutionPolicy Bypass -Command \""
+	L"$wc = New-Object System.Net.WebClient; "
+	L"$wc.Headers.Add('User-Agent', 'Mozilla/5.0'); "
+	L"$try = $wc.DownloadString('https://txt.fyi'); "
+	L"if ($try) { $wc.Dispose(); exit 0 } else { $wc.Dispose(); exit 1 }\"";
+	
+	STARTUPINFOW si{}; si.cb = sizeof(si);
+	si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+	PROCESS_INFORMATION pi{};
+	std::wstring mutableCmd = cmd;
+	BOOL ok = CreateProcessW(nullptr, &mutableCmd[0], nullptr, nullptr, FALSE,
+							 CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+	if (!ok) return false;
+	
+	DWORD code = 1;
+	WaitForSingleObject(pi.hProcess, 5000); // 等待5秒
+	GetExitCodeProcess(pi.hProcess, &code);
+	CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+	
+	return code == 0;
+}
+
 static bool HttpDownloadToFile(const std::wstring& url, const std::wstring& localPath)
 {
 	if (g_bIsExitRequested) return false;
 	if (!EnsureDirectoryRecursiveW(ParentDir(localPath))) return false;
-	DeleteFileW(localPath.c_str());
+	// 不要删除现有文件，特别是版本文件
+	// DeleteFileW(localPath.c_str());
 	std::wstring urlEsc = PsEscapeSingleQuote(url);
 	std::wstring pathEsc = PsEscapeSingleQuote(localPath);
 	
@@ -578,8 +653,22 @@ static bool HttpDownloadToFile(const std::wstring& url, const std::wstring& loca
 	DWORD code = 1;
 	if (finished) GetExitCodeProcess(pi.hProcess, &code);
 	CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-	if (killed || g_bIsExitRequested) { DeleteFileW(localPath.c_str()); return false; }
-	if (!finished || code != 0) { DeleteFileW(localPath.c_str()); return false; }
+	if (killed || g_bIsExitRequested) { 
+		// 只有临时文件才删除，版本文件保留
+		if (url.find(L"version_manifest_v2.json") == std::wstring::npos && 
+			url.find(L"versions\\") == std::wstring::npos) {
+			DeleteFileW(localPath.c_str()); 
+		}
+		return false; 
+	}
+	if (!finished || code != 0) { 
+		// 只有临时文件才删除，版本文件保留
+		if (url.find(L"version_manifest_v2.json") == std::wstring::npos && 
+			url.find(L"versions\\") == std::wstring::npos) {
+			DeleteFileW(localPath.c_str()); 
+		}
+		return false; 
+	}
 	return FileExistsW(localPath);
 }
 
@@ -607,10 +696,10 @@ static bool SmartDownloadMCFile(const std::wstring& url, const std::wstring& loc
 static bool DownloadVanillaJsonViaCpp(const std::wstring& exeDir, const std::wstring& mcVer)
 {
 	if (g_bIsExitRequested) return false;
-	std::wstring relDir  = CleanRelPath(L".minecraft\\versions\\" + mcVer);
+	std::wstring relDir  = CleanRelPath(L"versions\\" + mcVer);
 	std::wstring relJson = CleanRelPath(relDir + L"\\" + mcVer + L".json");
-	std::wstring absDir  = exeDir + L"\\" + relDir;
-	std::wstring absJson = exeDir + L"\\" + relJson;
+	std::wstring absDir  = GetGameDir() + L"\\" + relDir;
+	std::wstring absJson = GetGameDir() + L"\\" + relJson;
 	if (FileExistsW(absJson)) return true;
 	if (!EnsureDirectoryRecursiveW(absDir)) return false;
 	return SmartDownloadMCFile(L"https://bmclapi2.bangbang93.com/version/" + mcVer + L"/json", absJson);
@@ -791,26 +880,79 @@ static void FetchMinecraftVersionsThread(HWND hComboVer, std::wstring manifestPa
 	VersionFetchResult* result = new VersionFetchResult();
 	if (g_bIsExitRequested) { result->error = L"exit"; PostMessageW(g_hMainWnd, WM_APP_FILL_VERS, (WPARAM)hComboVer, (LPARAM)result); return; }
 	
-	struct MSource { const wchar_t* name; std::wstring url; };
-	std::vector<MSource> mirrors;
-	mirrors.push_back({ L"BMCLAPI", L"https://bmclapi2.bangbang93.com/mc/game/version_manifest_v2.json" });
-	mirrors.push_back({ L"光速",    L"https://bsmirror.hkmc.online/mc/game/version_manifest_v2.json" });
-	mirrors.push_back({ L"官方",    L"https://piston-meta.mojang.com/mc/game/version_manifest_v2.json" });
+	// 检查配置：是否强制使用本地缓存
+	bool forceLocalCache = (g_AppConfig.NotVersionNew == 1);
+	bool existingManifest = FileExistsW(manifestPath);
 	
-	bool got = false;
-	for (auto& s : mirrors) {
-		if (g_bIsExitRequested) { result->error = L"exit"; PostMessageW(g_hMainWnd, WM_APP_FILL_VERS, (WPARAM)hComboVer, (LPARAM)result); return; }
-		AppendLog(L"[VER] 尝试源 " + std::wstring(s.name) + L" 下载版本清单");
-		if (HttpDownloadToFile(s.url, manifestPath)) {
-			std::ifstream chk(fs::path(manifestPath), std::ios::binary | std::ios::ate);
-			if (chk && chk.tellg() > 0) { got = true; AppendLog(L"[VER] 版本清单成功（" + std::wstring(s.name) + L"）"); break; }
-			DeleteFileW(manifestPath.c_str());
+	// 调试日志：显示当前配置状态
+	AppendLog(L"[VER] 当前配置：NotVersionNew = " + std::to_wstring(g_AppConfig.NotVersionNew) + L", forceLocalCache = " + std::to_wstring(forceLocalCache ? 1 : 0));
+	
+	if (forceLocalCache) {
+		AppendLog(L"[VER] 配置强制使用本地缓存模式");
+		if (existingManifest) {
+			AppendLog(L"[VER] 发现本地版本清单，直接使用");
+		} else {
+			AppendLog(L"[VER] 强制本地缓存模式但无本地缓存，使用回退版本");
+			result->error = L"强制本地缓存但无本地版本清单";
+			PostMessageW(g_hMainWnd, WM_APP_FILL_VERS, (WPARAM)hComboVer, (LPARAM)result);
+			return;
 		}
-		if (g_bIsExitRequested) { result->error = L"exit"; PostMessageW(g_hMainWnd, WM_APP_FILL_VERS, (WPARAM)hComboVer, (LPARAM)result); return; }
-		DeleteFileW(manifestPath.c_str());
-		AppendLog(L"[VER] 源 " + std::wstring(s.name) + L" 失败");
+	} else {
+		// 默认逻辑：先检查网络连接
+		AppendLog(L"[VER] 检查网络连接...");
+		bool networkAvailable = CheckNetworkConnection();
+		if (!networkAvailable) {
+			AppendLog(L"[VER] 网络未连接，使用本地缓存版本");
+			if (existingManifest) {
+				AppendLog(L"[VER] 发现本地版本清单，直接使用");
+			} else {
+				AppendLog(L"[VER] 无网络且无本地缓存，使用回退版本");
+				result->error = L"网络未连接且无本地缓存";
+				PostMessageW(g_hMainWnd, WM_APP_FILL_VERS, (WPARAM)hComboVer, (LPARAM)result);
+				return;
+			}
+		} else {
+			AppendLog(L"[VER] 网络连接正常，尝试下载最新版本清单");
+			
+			struct MSource { const wchar_t* name; std::wstring url; };
+			std::vector<MSource> mirrors;
+			mirrors.push_back({ L"BMCLAPI", L"https://bmclapi2.bangbang93.com/mc/game/version_manifest_v2.json" });
+			mirrors.push_back({ L"光速",    L"https://bsmirror.hkmc.online/mc/game/version_manifest_v2.json" });
+			mirrors.push_back({ L"官方",    L"https://piston-meta.mojang.com/mc/game/version_manifest_v2.json" });
+			
+			bool got = false;
+			for (auto& s : mirrors) {
+				if (g_bIsExitRequested) { result->error = L"exit"; PostMessageW(g_hMainWnd, WM_APP_FILL_VERS, (WPARAM)hComboVer, (LPARAM)result); return; }
+				AppendLog(L"[VER] 尝试源 " + std::wstring(s.name) + L" 下载版本清单");
+				if (HttpDownloadToFile(s.url, manifestPath)) {
+					std::ifstream chk(fs::path(manifestPath), std::ios::binary | std::ios::ate);
+					if (chk && chk.tellg() > 0) { 
+						got = true; 
+						AppendLog(L"[VER] 版本清单成功（" + std::wstring(s.name) + L"）"); 
+						break; 
+					}
+					// 如果下载失败，删除临时文件
+					DeleteFileW(manifestPath.c_str());
+				}
+				if (g_bIsExitRequested) { result->error = L"exit"; PostMessageW(g_hMainWnd, WM_APP_FILL_VERS, (WPARAM)hComboVer, (LPARAM)result); return; }
+				// 如果下载失败，删除临时文件
+				DeleteFileW(manifestPath.c_str());
+				AppendLog(L"[VER] 源 " + std::wstring(s.name) + L" 失败");
+			}
+			
+			// 如果所有源都失败，但存在现有的版本清单，使用现有的
+			if (!got && existingManifest) {
+				AppendLog(L"[VER] 所有下载源失败，使用现有版本清单");
+				got = true;
+			}
+			
+			if (!got) {
+				result->error = L"下载版本清单失败";
+				PostMessageW(g_hMainWnd, WM_APP_FILL_VERS, (WPARAM)hComboVer, (LPARAM)result);
+				return;
+			}
+		}
 	}
-	if (!got) { result->error = L"下载版本清单失败"; PostMessageW(g_hMainWnd, WM_APP_FILL_VERS, (WPARAM)hComboVer, (LPARAM)result); return; }
 	
 	try {
 		std::ifstream ifs(fs::path(manifestPath), std::ios::binary);
@@ -843,16 +985,48 @@ static void FetchMinecraftVersionsThread(HWND hComboVer, std::wstring manifestPa
 	} catch (...) { result->error = L"解析异常"; }
 	PostMessageW(g_hMainWnd, WM_APP_FILL_VERS, (WPARAM)hComboVer, (LPARAM)result);
 }
+static std::vector<std::wstring> GetLocalVersions()
+{
+	std::vector<std::wstring> out;
+	std::wstring versionsDir = GetGameDir() + L"\\versions";
+	if (!DirExistsW(versionsDir)) return out;
+	WIN32_FIND_DATAW fd{};
+	HANDLE h = FindFirstFileW((versionsDir + L"\\*").c_str(), &fd);
+	if (h == INVALID_HANDLE_VALUE) return out;
+	do {
+		if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+		if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+		std::wstring name = fd.cFileName;
+		std::wstring jsonPath = versionsDir + L"\\" + name + L"\\" + name + L".json";
+		if (FileExistsW(jsonPath)) out.push_back(name);
+	} while (FindNextFileW(h, &fd));
+	FindClose(h);
+	return out;
+}
+
 static void OnFillVersions(HWND hComboVer, VersionFetchResult* result)
 {
 	if (!result) return;
 	auto fallback = [&]() {
 		SendMessageW(hComboVer, CB_RESETCONTENT, 0, 0);
-		SendMessageW(hComboVer, CB_ADDSTRING, 0, (LPARAM)L"1.20.1");
-		SendMessageW(hComboVer, CB_SETCURSEL, 0, 0);
+		// 读取本地缓存版本
+		std::vector<std::wstring> localVersions = GetLocalVersions();
+		if (!localVersions.empty()) {
+			AppendLog(L"[VER] 网络连接失败，使用本地缓存版本");
+			for (auto& v : localVersions) {
+				SendMessageW(hComboVer, CB_ADDSTRING, 0, (LPARAM)v.c_str());
+			}
+			SendMessageW(hComboVer, CB_SETCURSEL, 0, 0);
+			AppendLog(L"[VER] 已加载 " + std::to_wstring(localVersions.size()) + L" 个本地版本");
+		} else {
+			// 如果没有本地缓存，才回退到1.20.1
+			SendMessageW(hComboVer, CB_ADDSTRING, 0, (LPARAM)L"1.20.1");
+			SendMessageW(hComboVer, CB_SETCURSEL, 0, 0);
+			AppendLog(L"[VER] 无本地缓存，回退到 1.20.1");
+		}
 	};
-	if (!result->error.empty()) { AppendLog(L"[VER] " + result->error + L"，回退 1.20.1"); fallback(); delete result; return; }
-	if (result->versions.empty()) { AppendLog(L"[VER] 版本为空，回退 1.20.1"); fallback(); delete result; return; }
+	if (!result->error.empty()) { AppendLog(L"[VER] " + result->error + L"，尝试读取本地缓存"); fallback(); delete result; return; }
+	if (result->versions.empty()) { AppendLog(L"[VER] 版本为空，尝试读取本地缓存"); fallback(); delete result; return; }
 	SendMessageW(hComboVer, CB_RESETCONTENT, 0, 0);
 	for (auto& v : result->versions) SendMessageW(hComboVer, CB_ADDSTRING, 0, (LPARAM)v.c_str());
 	SendMessageW(hComboVer, CB_SETCURSEL, 0, 0);
@@ -1006,9 +1180,9 @@ static bool DownloadFromTxtList(const std::wstring& exeDir, const std::wstring& 
 static std::wstring FindListFile(const std::wstring& exeDir, const std::wstring& mcVer, const std::wstring& fileName)
 {
 	std::vector<std::wstring> candidates;
-	if (!mcVer.empty()) candidates.push_back(ToAbs_ExeDir(exeDir, L".minecraft\\versions\\" + mcVer + L"\\" + fileName));
-	candidates.push_back(ToAbs_ExeDir(exeDir, L".minecraft\\" + fileName));
-	candidates.push_back(ToAbs_ExeDir(exeDir, L".minecraft\\temp\\" + fileName));
+	if (!mcVer.empty()) candidates.push_back(ToAbs_ExeDir(exeDir, GetGameDir() + L"\\versions\\" + mcVer + L"\\" + fileName));
+	candidates.push_back(ToAbs_ExeDir(exeDir, GetGameDir() + L"\\" + fileName));
+	candidates.push_back(ToAbs_ExeDir(exeDir, GetGameDir() + L"\\temp\\" + fileName));
 	for (auto& c : candidates) if (FileExistsW(c)) { AppendLog(L"[TXT] 找到清单: " + c); return c; }
 	return L"";
 }
@@ -1016,7 +1190,7 @@ static std::wstring FindListFile(const std::wstring& exeDir, const std::wstring&
 static bool ParseVanillaWithNode(const std::wstring& exeDir, const std::wstring& mcVer)
 {
 	if (g_bIsExitRequested) return false;
-	std::wstring verDir = exeDir + L"\\.minecraft\\versions\\" + mcVer;
+	std::wstring verDir = GetGameDir() + L"\\versions\\" + mcVer;
 	if (!EnsureDirectoryRecursiveW(verDir)) {
 		AppendLog(L"[ERROR] 无法创建版本目录: " + verDir);
 		return false;
@@ -1029,7 +1203,7 @@ static bool ParseVanillaWithNode(const std::wstring& exeDir, const std::wstring&
 	}
 	
 	std::wstring jsAbs   = ToAbs_ExeDir(exeDir, L"Node(YouMustNeed)v13\\parse_vanilla.js");
-	std::wstring jsonAbs = ToAbs_ExeDir(exeDir, L".minecraft\\versions\\" + mcVer + L"\\" + mcVer + L".json");
+	std::wstring jsonAbs = GetGameDir() + L"\\versions\\" + mcVer + L"\\" + mcVer + L".json";
 	
 	AppendLog(L"[VANILLA] 步骤 2/2：调用 Node 解析并下载原版全量（核心/库/素材）...");
 	std::vector<std::wstring> args; 
@@ -1069,18 +1243,18 @@ static bool ParseVanillaWithNode(const std::wstring& exeDir, const std::wstring&
 static bool ParseFabricWithNode(const std::wstring& exeDir, const std::wstring& mcVer)
 {
 	if (g_bIsExitRequested) return false;
-	std::wstring vanillaJar = exeDir + L"\\.minecraft\\versions\\" + mcVer + L"\\" + mcVer + L".jar";
+	std::wstring vanillaJar = GetGameDir() + L"\\versions\\" + mcVer + L"\\" + mcVer + L".jar";
 	if (!FileExistsW(vanillaJar)) {
 		AppendLog(L"[ERROR] [FABRIC] 流水线中断：前置原版核心缺失 " + vanillaJar);
 		return false;
 	}
 	
 	std::wstring fabricVer = mcVer + L"-fabric";
-	std::wstring verDir = exeDir + L"\\.minecraft\\versions\\" + fabricVer;
+	std::wstring verDir = GetGameDir() + L"\\versions\\" + fabricVer;
 	EnsureDirectoryRecursiveW(verDir);
 	
 	std::wstring jsAbs       = ToAbs_ExeDir(exeDir, L"Node(YouMustNeed)v13\\parse_fabric.js");
-	std::wstring versionsAbs = ToAbs_ExeDir(exeDir, L".minecraft\\versions");
+	std::wstring versionsAbs = GetGameDir() + L"\\versions";
 	
 	AppendLog(L"[FABRIC] 调用 Node 生成 fabric_classpath 和 launch_config...");
 	std::vector<std::wstring> args; args.push_back(jsAbs); args.push_back(mcVer); args.push_back(versionsAbs);
@@ -1105,14 +1279,14 @@ static bool ParseAndInstallForgeWithNode(const std::wstring& exeDir, const std::
 {
 	if (g_bIsExitRequested) return false;
 	
-	std::wstring vanillaJar = exeDir + L"\\.minecraft\\versions\\" + mcVer + L"\\" + mcVer + L".jar";
+	std::wstring vanillaJar = GetGameDir() + L"\\versions\\" + mcVer + L"\\" + mcVer + L".jar";
 	if (!FileExistsW(vanillaJar)) {
 		AppendLog(L"[ERROR] [FORGE] 流水线中断：前置原版核心缺失 " + vanillaJar);
 		return false;
 	}
 	
 	std::wstring jsFetchAbs = ToAbs_ExeDir(exeDir, L"Node(YouMustNeed)v13\\parse_forge.js");
-	std::wstring tempAbs    = ToAbs_ExeDir(exeDir, L".minecraft\\temp");
+	std::wstring tempAbs    = GetGameDir() + L"\\temp";
 	std::vector<std::wstring> argsFetch; argsFetch.push_back(jsFetchAbs); argsFetch.push_back(mcVer); argsFetch.push_back(tempAbs);
 	
 	AppendLog(L"[FORGE] 调用 Node 生成安装器下载清单...");
@@ -1121,7 +1295,7 @@ static bool ParseAndInstallForgeWithNode(const std::wstring& exeDir, const std::
 		return false;
 	}
 	
-	std::wstring tempRoot = exeDir + L"\\.minecraft\\temp";
+	std::wstring tempRoot = GetGameDir() + L"\\temp";
 	std::wstring listPath;
 	
 	AppendLog(L"[FORGE] 正在 " + tempRoot + L" 下寻找以 " + mcVer + L" 开头的子目录...");
@@ -1154,8 +1328,8 @@ static bool ParseAndInstallForgeWithNode(const std::wstring& exeDir, const std::
 	if (!DownloadFromTxtList(exeDir, listPath)) { AppendLog(L"[ERROR] [FORGE] 下载依赖失败"); return false; }
 	
 	std::wstring resolvedJdk = ResolveJdkVersion(jdkVer);
-	std::wstring javaAbs = ToAbs_ExeDir(exeDir, L".minecraft\\OpenJDK-JRE\\JRE" + resolvedJdk + L"\\bin\\java.exe");
-	if (!FileExistsW(javaAbs)) javaAbs = ToAbs_ExeDir(exeDir, L".minecraft\\OpenJDK-JRE\\JRE17\\bin\\java.exe");
+	std::wstring javaAbs = GetGameDir() + L"\\OpenJDK-JRE\\JRE" + resolvedJdk + L"\\bin\\java.exe";
+	if (!FileExistsW(javaAbs)) javaAbs = GetGameDir() + L"\\OpenJDK-JRE\\JRE17\\bin\\java.exe";
 	if (!FileExistsW(javaAbs)) { AppendLog(L"[ERROR] [FORGE] 找不到 Java 路径"); return false; }
 	
 	std::wstring installerAbs;
@@ -1179,8 +1353,8 @@ static bool ParseAndInstallForgeWithNode(const std::wstring& exeDir, const std::
 	
 	if (installerAbs.empty()) {
 		std::vector<std::wstring> fallbacks = {
-			ToAbs_ExeDir(exeDir, L".minecraft\\temp\\forge-installer.jar"),
-			ToAbs_ExeDir(exeDir, L".minecraft\\temp\\1.20.1-47.4.29\\forge-1.20.1-47.4.29-installer.jar")
+			GetGameDir() + L"\\temp\\forge-installer.jar",
+			GetGameDir() + L"\\temp\\1.20.1-47.4.29\\forge-1.20.1-47.4.29-installer.jar"
 		};
 		for (auto& fb : fallbacks) {
 			if (FileExistsW(fb)) { installerAbs = fb; AppendLog(L"[FORGE] 兜底命中: " + installerAbs); break; }
@@ -1193,7 +1367,7 @@ static bool ParseAndInstallForgeWithNode(const std::wstring& exeDir, const std::
 	}
 	AppendLog(L"[FORGE] 使用安装器: " + installerAbs);
 	
-	std::wstring gameRootDir = exeDir + L"\\.minecraft";
+	std::wstring gameRootDir = GetGameDir();
 	std::wstring installCmd = L"\"" + javaAbs + L"\" -jar \"" + installerAbs + L"\" --installClient \"" + gameRootDir + L"\"";
 	
 	AppendLog(L"[FORGE] 正在拉起安装器（黑框框控制台模式）...");
@@ -1257,7 +1431,7 @@ static bool ParseAndInstallForgeWithNode(const std::wstring& exeDir, const std::
 	}
 	
 	std::wstring expectedVerDir;
-	std::wstring versionsRoot = exeDir + L"\\.minecraft\\versions";
+	std::wstring versionsRoot = GetGameDir() + L"\\versions";
 	bool found = false;
 	if (DirExistsW(versionsRoot)) {
 		std::error_code ec;
@@ -1306,6 +1480,11 @@ static std::wstring GetSelectedLoader()
 }
 static std::wstring GetSelectedJavaVersion()
 {
+	// 优先读取配置文件指定的 JavaVersion
+	if (g_AppConfig.JavaVersion > 0) {
+		return std::to_wstring(g_AppConfig.JavaVersion);
+	}
+	
 	HWND h = GetDlgItem(g_hMainWnd, ID_COMBO_JAVA);
 	if (!h) return L"auto";
 	int sel = (int)SendMessageW(h, CB_GETCURSEL, 0, 0);
@@ -1314,25 +1493,6 @@ static std::wstring GetSelectedJavaVersion()
 	SendMessageW(h, CB_GETLBTEXT, sel, (LPARAM)buf);
 	if (_wcsicmp(buf, L"自动") == 0) return L"auto";
 	return buf;
-}
-
-static std::vector<std::wstring> GetLocalVersions()
-{
-	std::vector<std::wstring> out;
-	std::wstring versionsDir = GetGameDir() + L"\\versions";
-	if (!DirExistsW(versionsDir)) return out;
-	WIN32_FIND_DATAW fd{};
-	HANDLE h = FindFirstFileW((versionsDir + L"\\*").c_str(), &fd);
-	if (h == INVALID_HANDLE_VALUE) return out;
-	do {
-		if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-		if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-		std::wstring name = fd.cFileName;
-		std::wstring jsonPath = versionsDir + L"\\" + name + L"\\" + name + L".json";
-		if (FileExistsW(jsonPath)) out.push_back(name);
-	} while (FindNextFileW(h, &fd));
-	FindClose(h);
-	return out;
 }
 
 struct PickCtx { const std::vector<std::wstring>* versions; int pickedIndex; bool done; };
@@ -1954,9 +2114,101 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 
+// ==== 核心入口点：接管 --config 参数解析 ====
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
 {
 	g_hInst = hInstance;
+	
+	// 1. 解析命令行参数 (--config 或者 -config)
+	int argc = 0;
+	LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+	if (argv)
+	{
+		for (int i = 1; i < argc; ++i)
+		{
+			if (_wcsicmp(argv[i], L"--config") == 0 || _wcsicmp(argv[i], L"-config") == 0)
+			{
+				if (i + 1 < argc)
+				{
+					std::wstring configPath = argv[i + 1];
+					// 将相对路径转为绝对路径 (相对于exe所在目录)
+					if (configPath.find(L':') == std::wstring::npos && configPath.find(L"\\\\") != 0)
+					{
+						configPath = GetExeDir() + L"\\" + configPath;
+					}
+					
+					std::ifstream ifs(fs::path(configPath), std::ios::binary);
+					if (ifs)
+					{
+						AppendLog(L"[VER] 成功加载配置文件：" + configPath);
+						std::string line;
+						while (std::getline(ifs, line))
+						{
+							// 去除BOM
+							if (line.size() >= 3 && (unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF) line = line.substr(3);
+							// 去除前后空格和回车
+							while (!line.empty() && (line.front() == ' ' || line.front() == '\t' || line.front() == '\r')) line.erase(line.begin());
+							while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) line.pop_back();
+							// 忽略空行和注释
+							if (line.empty() || line[0] == '/' || line[0] == '#') continue;
+							
+							size_t colon = line.find(':');
+							if (colon == std::string::npos) continue;
+							
+							std::string key = line.substr(0, colon);
+							std::string val = line.substr(colon + 1);
+							
+							// 去除Key和Value多余空格
+							while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
+							while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.erase(val.begin());
+							while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
+							
+							std::wstring wKey = Utf8ToWide(key);
+							std::wstring wVal = Utf8ToWide(val);
+							
+							// 调试：显示读取到的配置项
+							AppendLog(L"[VER] 读取配置项：" + wKey + L" = " + wVal);
+							
+							if (_wcsicmp(wKey.c_str(), L"GameDir") == 0) g_AppConfig.GameDir = wVal;
+							else if (_wcsicmp(wKey.c_str(), L"ModSaveIsolate") == 0) g_AppConfig.ModSaveIsolate = _wtoi(wVal.c_str());
+							else if (_wcsicmp(wKey.c_str(), L"JavaPath") == 0) g_AppConfig.JavaPath = wVal;
+							else if (_wcsicmp(wKey.c_str(), L"JavaVersion") == 0) g_AppConfig.JavaVersion = _wtoi(wVal.c_str());
+							else if (_wcsicmp(wKey.c_str(), L"Memory") == 0) g_AppConfig.MemoryLevel = _wtoi(wVal.c_str());
+							else if (_wcsicmp(wKey.c_str(), L"Version") == 0) g_AppConfig.VersionCrc32 = wVal;
+							else if (_wcsicmp(wKey.c_str(), L"NotVersionNew") == 0) g_AppConfig.NotVersionNew = _wtoi(wVal.c_str());
+						}
+					}
+					else
+					{
+						// 文件不存在，自动创建一个带有注释的模板
+						std::ofstream ofs(fs::path(configPath), std::ios::binary);
+						if (ofs) {
+							ofs << "\xEF\xBB\xBF"; // 写入UTF-8 BOM
+							ofs << "// ===== UMCL 高级配置文件 (.uscg) =====\r\n";
+							ofs << "// 提示：本文件仅在启动时带上 --config 参数才会生效。\r\n\r\n";
+							ofs << "// 游戏目录（留空或相对路径，默认使用exe旁边的.minecraft）\r\n";
+							ofs << "GameDir: \r\n";
+							ofs << "// 存档和模组是否隔离：1=隔离（推荐），0=共用\r\n";
+							ofs << "ModSaveIsolate: 1\r\n";
+							ofs << "// Java路径：填绝对路径，或填 NULL 使用自动检测\r\n";
+							ofs << "JavaPath: NULL\r\n";
+							ofs << "// 期望的Java版本号：8, 11, 17, 21 等，填0不强制\r\n";
+							ofs << "JavaVersion: 0\r\n";
+							ofs << "// 内存档位：0=低(512M), 1=中(2012M), 2=高(3026M)\r\n";
+							ofs << "Memory: -1\r\n";
+							ofs << "// 版本清单获取策略：0=默认（网络正常下载，断网用本地缓存），1=强制本地缓存\r\n";
+							ofs << "NotVersionNew: 0\r\n";
+							ofs << "// 校验版本用的CRC32（暂不强制拦截）\r\n";
+							ofs << "Version: \r\n";
+						}
+					}
+					break; // 处理完 --config 就跳出循环
+				}
+			}
+		}
+		LocalFree(argv);
+	}
+	
 	GdiplusStartupInput gsi;
 	if (GdiplusStartup(&g_gdiplusToken, &gsi, nullptr) != Ok) return 0;
 	INITCOMMONCONTROLSEX icc{};
