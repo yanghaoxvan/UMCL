@@ -1,20 +1,23 @@
-# UMCL-Up-Minecraft-Launcher-
-UMCL（Up!Minecraft Launcher）虽然界面很简陋，但是它兼容的系统非常的NB：
-win7SP1
-WIN7 SP2
-WIN7 SP3
-WIN8
-WIN8.1
-WIN10
-WIN11
-但是这只是还是加上NODEJS的结果！！！！
-如果去掉nodejs：
-WINXP
-WIN7
-WIN8
-WIN8.1
-WIN10
-WIN11
-字体系统理论上可以支持win3.0
-不用打任何的新版本布丁！（.NET,JAVA所有都不用装！除了极老的系统需要打KB2533623）
-原始创作者永远为 TONY (yanghaoxvan)。任何衍生版 本均不得声称本项目的原始作者是他人
+# UMCL
+一个Minecraft启动器
+
+## 主要特性
+- 智能网络检测和离线支持
+- 可选强制本地缓存模式，避免网络依赖
+- 灵活的配置文件系统
+- 完善的错误处理和日志记录
+
+## 配置使用
+使用配置：在cmd里输入UMCL.exe --config config.uscg
+
+## 配置选项
+- NotVersionNew：版本清单获取策略：0=默认（网络正常下载，断网用本地缓存），1=强制本地缓存
+- Memory：内存档位：0=低(512M), 1=中(2012M), 2=高(3026M)，-1程序自动判断
+- JavaVersion: 期望的Java版本号：8, 11, 17, 21，填0不强制
+- JavaPath：Java路径：填绝对路径，或填 NULL 使用自动检测
+- ModSaveIsolate: 存档和模组是否隔离：1=隔离（刚出炉的功能不知道会不会生效），0=共用（建议，程序本来就是要兼容多版本共存档）
+- GameDir：游戏目录（留空，相对路径或绝对路径，默认使用exe旁边的.minecraft）
+
+ ## 安装的补丁
+ - 非常老的系统需要打KB2533623
+原始创作者永远为 GitHub账户 (yanghaoxvan)。任何衍生版 本均不得声称本项目的原始作者是他人
